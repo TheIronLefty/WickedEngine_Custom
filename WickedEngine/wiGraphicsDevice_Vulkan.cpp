@@ -1221,16 +1221,36 @@ namespace vulkan_internal
 		surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 		bool valid = false;
 
-		for (const auto& format : swapchain_formats)
+		VkColorSpaceKHR preferredColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+		if (internal_state->desc.allow_hdr)
 		{
-			if (!internal_state->desc.allow_hdr && format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-				continue;
-			if (format.format == surfaceFormat.format)
+			switch (surfaceFormat.format)
 			{
-				surfaceFormat = format;
-				valid = true;
+			case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+			case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+				preferredColorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+				break;
+			case VK_FORMAT_R16G16B16A16_SFLOAT:
+				preferredColorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+				break;
+			default:
 				break;
 			}
+		}
+		const VkColorSpaceKHR candidateColorSpaces[] = { preferredColorSpace, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+		for (VkColorSpaceKHR candidateColorSpace : candidateColorSpaces)
+		{
+			for (const auto& format : swapchain_formats)
+			{
+				if (format.format == surfaceFormat.format && format.colorSpace == candidateColorSpace)
+				{
+					surfaceFormat = format;
+					valid = true;
+					break;
+				}
+			}
+			if (valid)
+				break;
 		}
 		if (!valid)
 		{
@@ -1567,6 +1587,15 @@ using namespace vulkan_internal;
 				}
 			}
 
+			// Waits for async copies that were submitted from any thread:
+			async_wait_locker.lock();
+			for (auto& x : async_waitSemaphoreInfos)
+			{
+				submit_waitSemaphoreInfos.push_back(x);
+			}
+			async_waitSemaphoreInfos.clear();
+			async_wait_locker.unlock();
+
 			VkSubmitInfo2 submitInfo = {};
 			submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
 			submitInfo.commandBufferInfoCount = (uint32_t)submit_cmds.size();
@@ -1653,6 +1682,10 @@ using namespace vulkan_internal;
 				vkDestroySemaphore(device->device, sema, nullptr);
 			}
 		}
+		for (auto& sema : semaphore_pool)
+		{
+			vkDestroySemaphore(device->device, sema, nullptr);
+		}
 	}
 	GraphicsDevice_Vulkan::CopyAllocator::CopyCMD GraphicsDevice_Vulkan::CopyAllocator::allocate(uint64_t staging_size)
 	{
@@ -1735,6 +1768,7 @@ using namespace vulkan_internal;
 
 			if (!wait_cpu)
 			{
+				std::scoped_lock lock(locker);
 				for (int q = 0; q < QUEUE_COUNT; ++q)
 				{
 					CommandQueue& queue = device->queues[q];
@@ -1743,7 +1777,18 @@ using namespace vulkan_internal;
 
 					auto& signal = signals.emplace_back();
 					signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-					signal.semaphore = device->new_semaphore();
+					if (semaphore_pool.empty())
+					{
+						VkSemaphoreCreateInfo info = {};
+						info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+						vulkan_check(vkCreateSemaphore(device->device, &info, nullptr, &signal.semaphore));
+						device->set_semaphore_name(signal.semaphore, "AsyncCopySemaphore");
+					}
+					else
+					{
+						signal.semaphore = semaphore_pool.back();
+						semaphore_pool.pop_back();
+					}
 					signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 				}
 				submitInfo.pSignalSemaphoreInfos = signals.data();
@@ -1772,11 +1817,11 @@ using namespace vulkan_internal;
 				CommandQueue& queue = device->queues[q];
 				if (queue.queue == nullptr)
 					continue;
-				std::scoped_lock lock(*queue.locker);
-				queue.submit_waitSemaphoreInfos.push_back(signals.back());
+				queue.async_wait_locker.lock();
+				queue.async_waitSemaphoreInfos.push_back(signals.back());
+				queue.async_wait_locker.unlock();
+				cmd.semaphores.push_back(signals.back().semaphore);
 				signals.pop_back();
-
-				cmd.semaphores.push_back(queue.submit_waitSemaphoreInfos.back().semaphore);
 			}
 
 			std::scoped_lock lock(locker);
@@ -4282,6 +4327,7 @@ using namespace vulkan_internal;
 			}
 
 			wi::vector<VkBufferImageCopy> copyRegions;
+			bool partial_init = false;
 
 			const uint32_t data_stride = GetFormatStride(desc->format);
 			const uint32_t block_size = GetFormatBlockSize(desc->format);
@@ -4302,7 +4348,9 @@ using namespace vulkan_internal;
 					const uint32_t dst_slicepitch = dst_rowpitch * num_blocks_y;
 					const uint32_t src_rowpitch = subresourceData.row_pitch;
 					const uint32_t src_slicepitch = subresourceData.slice_pitch;
-					for (uint32_t z = 0; z < depth; ++z)
+					const bool skip = subresourceData.data_ptr == nullptr; // skip initialization of this subresource
+					partial_init |= skip;
+					for (uint32_t z = 0; z < depth && !skip; ++z)
 					{
 						uint8_t* dst_slice = (uint8_t*)mapped_data + copyOffset + dst_slicepitch * z;
 						uint8_t* src_slice = (uint8_t*)subresourceData.data_ptr + src_slicepitch * z;
@@ -4316,7 +4364,7 @@ using namespace vulkan_internal;
 						}
 					}
 
-					if (cmd.IsValid())
+					if (cmd.IsValid() && !skip)
 					{
 						VkBufferImageCopy copyRegion = {};
 						copyRegion.bufferOffset = copyOffset;
@@ -4373,25 +4421,39 @@ using namespace vulkan_internal;
 
 				vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
 
-				vkCmdCopyBufferToImage(
-					cmd.transferCommandBuffer,
-					to_internal(&cmd.uploadbuffer)->resource,
-					internal_state->resource,
-					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-					(uint32_t)copyRegions.size(),
-					copyRegions.data()
-				);
+				if (!copyRegions.empty())
+				{
+					vkCmdCopyBufferToImage(
+						cmd.transferCommandBuffer,
+						to_internal(&cmd.uploadbuffer)->resource,
+						internal_state->resource,
+						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						(uint32_t)copyRegions.size(),
+						copyRegions.data()
+					);
+				}
 
-				copyAllocator.submit(cmd);
-
-				// Note: the copy allocator is done at this point on CPU and GPU, so transition will be safe:
 				std::swap(barrier.srcStageMask, barrier.dstStageMask);
 				barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 				barrier.newLayout = _ConvertImageLayout(texture->desc.layout);
 				barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
 				barrier.dstAccessMask = _ParseResourceState(texture->desc.layout);
-				std::scoped_lock lck(transitionLocker);
-				init_transitions.push_back(barrier);
+
+				if (partial_init)
+				{
+					barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+					barrier.dstAccessMask = 0;
+					vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
+					copyAllocator.submit(cmd);
+				}
+				else
+				{
+					copyAllocator.submit(cmd);
+
+					// Note: the copy allocator is done at this point on CPU and GPU, so transition will be safe:
+					std::scoped_lock lck(transitionLocker);
+					init_transitions.push_back(barrier);
+				}
 			}
 		}
 		else if(texture->desc.layout != ResourceState::UNDEFINED && internal_state->resource != VK_NULL_HANDLE)
@@ -6926,7 +6988,7 @@ using namespace vulkan_internal;
 			std::scoped_lock lck(copyAllocator.locker);
 			for (auto& sema : copyAllocator.async_semaphore_recycle[GetBufferIndex()]) // first free this buffer's recycleable semaphores, only after add to it!
 			{
-				free_semaphore(sema);
+				copyAllocator.semaphore_pool.push_back(sema);
 			}
 			copyAllocator.async_semaphore_recycle[GetBufferIndex()].clear();
 			while (!copyAllocator.async_worklist.empty() && vkGetFenceStatus(device, copyAllocator.async_worklist.front().fence) == VK_SUCCESS)
@@ -7252,6 +7314,139 @@ using namespace vulkan_internal;
 				1,
 				&copyRegion
 			);
+		}
+
+		if (name != nullptr && debugUtils)
+		{
+			vkCmdEndDebugUtilsLabelEXT(cmd.transferCommandBuffer);
+		}
+
+		copyAllocator.submit(cmd, false);
+	}
+	void GraphicsDevice_Vulkan::CopyTextureAsync(const TextureCopyCommand* commands, uint32_t command_count, const char* name) const
+	{
+		if (command_count == 0)
+			return;
+		CopyAllocator::CopyCMD cmd = copyAllocator.allocate(0);
+
+		if (name != nullptr && debugUtils)
+		{
+			VkDebugUtilsLabelEXT label = { VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT };
+			label.pLabelName = name;
+			label.color[0] = 0.0f;
+			label.color[1] = 0.0f;
+			label.color[2] = 0.0f;
+			label.color[3] = 1.0f;
+			vkCmdBeginDebugUtilsLabelEXT(cmd.transferCommandBuffer, &label);
+		}
+
+		auto get_aspect = [](Format format) {
+			VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+			if (IsFormatDepthSupport(format))
+			{
+				aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+				if (IsFormatStencilSupport(format))
+				{
+					aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+				}
+			}
+			return aspect;
+		};
+
+		static constexpr uint32_t batch_size = 16;
+		VkImageMemoryBarrier2 barriers_before[batch_size * 2];
+		VkImageMemoryBarrier2 barriers_after[batch_size * 2];
+		VkDependencyInfo dependencyInfo = {};
+		dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+
+		for (uint32_t batch_start = 0; batch_start < command_count; batch_start += batch_size)
+		{
+			const uint32_t batch_end = std::min(command_count, batch_start + batch_size);
+			uint32_t barrier_count = 0;
+			for (uint32_t i = batch_start; i < batch_end; ++i)
+			{
+				const TextureCopyCommand& command = commands[i];
+
+				VkImageMemoryBarrier2 barrier = {};
+				barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.subresourceRange.levelCount = 1;
+				barrier.subresourceRange.layerCount = 1;
+
+				// src:
+				barrier.image = to_internal(command.src)->resource;
+				barrier.subresourceRange.aspectMask = get_aspect(command.src->desc.format);
+				barrier.subresourceRange.baseMipLevel = command.src_mip;
+				barrier.subresourceRange.baseArrayLayer = command.src_slice;
+				barrier.oldLayout = _ConvertImageLayout(command.src->desc.layout);
+				barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				barrier.srcAccessMask = 0;
+				barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+				barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+				barriers_before[barrier_count] = barrier;
+				std::swap(barrier.oldLayout, barrier.newLayout);
+				std::swap(barrier.srcStageMask, barrier.dstStageMask);
+				barrier.srcAccessMask = 0;
+				barrier.dstAccessMask = 0;
+				barriers_after[barrier_count] = barrier;
+				barrier_count++;
+
+				// dst:
+				barrier.image = to_internal(command.dst)->resource;
+				barrier.subresourceRange.aspectMask = get_aspect(command.dst->desc.format);
+				barrier.subresourceRange.baseMipLevel = command.dst_mip;
+				barrier.subresourceRange.baseArrayLayer = command.dst_slice;
+				barrier.oldLayout = _ConvertImageLayout(command.dst->desc.layout);
+				barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				barrier.srcAccessMask = 0;
+				barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+				barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+				barriers_before[barrier_count] = barrier;
+				std::swap(barrier.oldLayout, barrier.newLayout);
+				std::swap(barrier.srcStageMask, barrier.dstStageMask);
+				barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+				barrier.dstAccessMask = 0;
+				barriers_after[barrier_count] = barrier;
+				barrier_count++;
+			}
+
+			dependencyInfo.imageMemoryBarrierCount = barrier_count;
+			dependencyInfo.pImageMemoryBarriers = barriers_before;
+			vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
+
+			for (uint32_t i = batch_start; i < batch_end; ++i)
+			{
+				const TextureCopyCommand& command = commands[i];
+				const TextureDesc& src_desc = command.src->desc;
+				VkImageCopy copy = {};
+				copy.srcSubresource.aspectMask = get_aspect(src_desc.format);
+				copy.srcSubresource.mipLevel = command.src_mip;
+				copy.srcSubresource.baseArrayLayer = command.src_slice;
+				copy.srcSubresource.layerCount = 1;
+				copy.dstSubresource.aspectMask = get_aspect(command.dst->desc.format);
+				copy.dstSubresource.mipLevel = command.dst_mip;
+				copy.dstSubresource.baseArrayLayer = command.dst_slice;
+				copy.dstSubresource.layerCount = 1;
+				copy.extent.width = std::max(1u, src_desc.width >> command.src_mip);
+				copy.extent.height = std::max(1u, src_desc.height >> command.src_mip);
+				copy.extent.depth = std::max(1u, src_desc.depth >> command.src_mip);
+				vkCmdCopyImage(
+					cmd.transferCommandBuffer,
+					to_internal(command.src)->resource,
+					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+					to_internal(command.dst)->resource,
+					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+					1,
+					&copy
+				);
+			}
+
+			dependencyInfo.imageMemoryBarrierCount = barrier_count;
+			dependencyInfo.pImageMemoryBarriers = barriers_after;
+			vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
 		}
 
 		if (name != nullptr && debugUtils)
@@ -8100,7 +8295,7 @@ using namespace vulkan_internal;
 						for (uint32_t mip = 0; mip < dst_desc.mip_levels; ++mip)
 						{
 							const uint32_t src_subresource = ComputeSubresource(mip, slice, aspect, src_desc.mip_levels, src_desc.array_size);
-							const SubresourceData& src_subresourcedata = internal_state_dst->mapped_subresources[src_subresource];
+							const SubresourceData& src_subresourcedata = internal_state_src->mapped_subresources[src_subresource];
 							const uint32_t num_blocks_x = mip_width / block_size;
 							const uint32_t num_blocks_y = mip_height / block_size;
 							copy.imageExtent.width = mip_width;
@@ -8217,12 +8412,24 @@ using namespace vulkan_internal;
 				}
 				copy.dstSubresource.baseArrayLayer = 0;
 				copy.dstSubresource.layerCount = dst_desc.array_size;
-				copy.dstSubresource.mipLevel = 0;
+
+				// Copy all mips like DX12 CopyResource does (min() guards mismatched descs):
+				VkImageCopy copies[16];
+				const uint32_t mip_count = std::min(std::min(src_desc.mip_levels, dst_desc.mip_levels), (uint32_t)arraysize(copies));
+				for (uint32_t mip = 0; mip < mip_count; ++mip)
+				{
+					copies[mip] = copy;
+					copies[mip].srcSubresource.mipLevel = mip;
+					copies[mip].dstSubresource.mipLevel = mip;
+					copies[mip].extent.width = std::max(1u, copy.extent.width >> mip);
+					copies[mip].extent.height = std::max(1u, copy.extent.height >> mip);
+					copies[mip].extent.depth = std::max(1u, copy.extent.depth >> mip);
+				}
 
 				vkCmdCopyImage(commandlist.GetCommandBuffer(),
 					internal_state_src->resource, _ConvertImageLayout(ResourceState::COPY_SRC),
 					internal_state_dst->resource, _ConvertImageLayout(ResourceState::COPY_DST),
-					1, &copy
+					mip_count, copies
 				);
 			}
 			else
