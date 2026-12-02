@@ -876,6 +876,7 @@ namespace vulkan_internal
 		wi::allocator::shared_ptr<GraphicsDevice_Vulkan::AllocationHandler> allocationhandler;
 		VmaAllocation allocation = nullptr;
 		VkImage resource = VK_NULL_HANDLE;
+		bool swapchain_image = false; // owned by the swapchain, only the views are destroyed
 		VkImageLayout defaultLayout = VK_IMAGE_LAYOUT_GENERAL;
 		VkBuffer staging_resource = VK_NULL_HANDLE;
 		struct TextureSubresource
@@ -962,7 +963,7 @@ namespace vulkan_internal
 				return;
 			allocationhandler->destroylocker.lock();
 			uint64_t framecount = allocationhandler->framecount;
-			if (resource)
+			if (resource && !swapchain_image)
 			{
 				allocationhandler->destroyer_images.push_back(std::make_pair(std::make_pair(resource, allocation), framecount));
 			}
@@ -1373,13 +1374,14 @@ namespace vulkan_internal
 			if (internal_state->textures[i].IsValid())
 			{
 				allocationhandler->destroylocker.lock();
-				internal_state->textures[i]->rtv = {};
-				internal_state->textures[i]->srv = {};
+				internal_state->textures[i]->destroy_subresources();
 				allocationhandler->destroylocker.unlock();
 			}
 			else
 			{
 				internal_state->textures[i] = wi::allocator::make_shared<Texture_Vulkan>();
+				internal_state->textures[i]->allocationhandler = allocationhandler;
+				internal_state->textures[i]->swapchain_image = true;
 			}
 			internal_state->textures[i]->resource = swapChainImages[i];
 			internal_state->textures[i]->defaultLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -3068,15 +3070,11 @@ using namespace vulkan_internal;
 		allocatorInfo.physicalDevice = physicalDevice;
 		allocatorInfo.device = device;
 		allocatorInfo.instance = instance;
-
-		// Core in 1.1
-		allocatorInfo.flags =
-			VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT |
-			VMA_ALLOCATOR_CREATE_KHR_BIND_MEMORY2_BIT;
+		allocatorInfo.vulkanApiVersion = VK_API_VERSION_1_3; // must match appInfo.apiVersion; makes dedicated allocation and bind_memory2 core for VMA
 
 		if (features_1_2.bufferDeviceAddress)
 		{
-			allocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+			allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 		}
 
 #if VMA_DYNAMIC_VULKAN_FUNCTIONS
@@ -3312,7 +3310,7 @@ using namespace vulkan_internal;
 		{
 			VkBufferCreateInfo bufferInfo = {};
 			bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-			bufferInfo.size = 4;
+			bufferInfo.size = 16;
 			bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 			bufferInfo.flags = 0;
 
@@ -4297,7 +4295,7 @@ using namespace vulkan_internal;
 					getWin32HandleInfoKHR.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
 					getWin32HandleInfoKHR.pNext = nullptr;
 					getWin32HandleInfoKHR.memory = allocationInfo.deviceMemory;
-					getWin32HandleInfoKHR.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
+					getWin32HandleInfoKHR.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR;
 					res = vulkan_check(vkGetMemoryWin32HandleKHR(allocationhandler->device, &getWin32HandleInfoKHR, &texture->shared_handle));
 #elif defined(__linux__)
 					VkMemoryGetFdInfoKHR memoryGetFdInfoKHR = {};
@@ -4314,6 +4312,8 @@ using namespace vulkan_internal;
 		// Issue data copy on request:
 		if (initial_data != nullptr)
 		{
+			// shortcut: copy regions below only handle the color aspect, add per-aspect/per-plane regions if depth or planar init data is ever needed
+			assert(!IsFormatDepthSupport(desc->format) && desc->format != Format::NV12);
 			CopyAllocator::CopyCMD cmd;
 			void* mapped_data = nullptr;
 			if (desc->usage == Usage::UPLOAD)
@@ -6851,7 +6851,6 @@ using namespace vulkan_internal;
 				cbSubmitInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
 				cbSubmitInfo.commandBuffer = commandlist.GetCommandBuffer();
 
-				queue.swapchain_updates = commandlist.prev_swapchains;
 				for (auto& swapchain : commandlist.prev_swapchains)
 				{
 					auto internal_state = to_internal(&swapchain);
@@ -6868,6 +6867,7 @@ using namespace vulkan_internal;
 					signalSemaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 					signalSemaphore.value = 0; // not a timeline semaphore
 
+					queue.swapchain_updates.push_back(swapchain);
 					queue.swapchains.push_back(internal_state->swapChain);
 					queue.swapchainImageIndices.push_back(internal_state->swapChainImageIndex);
 					queue.swapchainWaitSemaphores.push_back(signalSemaphore.semaphore);
@@ -7010,10 +7010,6 @@ using namespace vulkan_internal;
 	}
 	void GraphicsDevice_Vulkan::ClearPipelineStateCache()
 	{
-		layout_locker.lock();
-		pso_layouts.clear();
-		layout_locker.unlock();
-
 		pipelines_global.clear();
 
 		for (auto& x : commandlists)
@@ -8438,7 +8434,7 @@ using namespace vulkan_internal;
 				VkBufferCopy copy = {};
 				copy.srcOffset = 0;
 				copy.dstOffset = 0;
-				copy.size = std::min(pSrc->mapped_size, pSrc->mapped_size);
+				copy.size = std::min(pSrc->mapped_size, pDst->mapped_size);
 
 				vkCmdCopyBuffer(commandlist.GetCommandBuffer(),
 					internal_state_src->staging_resource,
